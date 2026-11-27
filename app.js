@@ -6,6 +6,9 @@ const fs = require('fs');
 const path = require('path');
 const { convertDocSendToPDF, createPDFFromScreenshots, MEMORY_SKIP_REASON } = require('./docsend');
 const { convertPitchToPDF } = require('./pitch');
+const { convertPapermarkToPDF } = require('./papermark');
+
+const CONVERTERS = { DocSend: convertDocSendToPDF, Pitch: convertPitchToPDF, Papermark: convertPapermarkToPDF };
 const { closeSharedBrowser } = require('./browser');
 const { classifyReply } = require('./threadReplies');
 const jobState = require('./jobState');
@@ -92,7 +95,8 @@ async function processNextConversion() {
 // Conversions parked on something only a person can supply: the DocSend
 // verification link, a passcode, or a different email address. Keyed by
 // channel + thread so the next reply in that thread can be matched.
-// kind: 'verify' (waiting for the emailed link) | 'passcode' | 'email'
+// kind: 'verify' (waiting for the emailed DocSend link) | 'code' (waiting
+// for the emailed Papermark code) | 'passcode' | 'email'
 const pendingPrompts = new Map();
 const PENDING_PROMPT_TTL_MS = 30 * 60 * 1000;
 
@@ -298,6 +302,32 @@ function runConversion({ channel, threadTs, provider, convert, docUrl, docId, me
         return;
       }
 
+      if (error.code === 'EMAIL_CODE_REQUIRED') {
+        // Papermark's verification is a six-digit code emailed to the
+        // viewer, not a link.
+        parkConversion('code', {
+          channel, threadTs, provider, convert, docUrl, docId, messageText,
+          cookies: null, email: error.email
+        });
+        await app.client.chat.postMessage({
+          channel,
+          thread_ts: threadTs,
+          text: [
+            `This link requires email verification, so I can't open it on my own.`,
+            `${provider} just emailed a six-digit verification code to *${error.email}*.`,
+            `Reply here in this thread with that code and I'll continue. You have 30 minutes; after that, post the link again for a fresh code.`,
+            EMAIL_OVERRIDE_HINT(error.email)
+          ].join('\n')
+        }).catch(console.error);
+        return;
+      }
+
+      if (error.code === 'UNSUPPORTED') {
+        console.log(`Unsupported ${provider} link ${docUrl}: ${error.userMessage}`);
+        await app.client.chat.postMessage({ channel, thread_ts: threadTs, text: error.userMessage }).catch(console.error);
+        return;
+      }
+
       if (error.code === 'EMAIL_REQUIRED') {
         parkConversion('email', {
           channel, threadTs, provider, convert, docUrl, docId, messageText,
@@ -308,7 +338,7 @@ function runConversion({ channel, threadTs, provider, convert, docUrl, docId, me
           thread_ts: threadTs,
           text: [
             `This link asks for an email address, and I couldn't read yours from your Slack profile.`,
-            `Reply here in this thread with the email address the document was shared with (DocSend may send a verification link there, which you'd then paste here unopened). You have 30 minutes.`
+            `Reply here in this thread with the email address the document was shared with (${provider} may send a verification ${provider === 'Papermark' ? 'code' : 'link'} there, which you'd then paste here${provider === 'Papermark' ? '' : ' unopened'}). You have 30 minutes.`
           ].join('\n')
         }).catch(console.error);
         return;
@@ -323,7 +353,7 @@ function runConversion({ channel, threadTs, provider, convert, docUrl, docId, me
           channel,
           thread_ts: threadTs,
           text: [
-            `DocSend didn't accept *${error.email}* (${error.reason}).`,
+            `${provider} didn't accept *${error.email}* (${error.reason}).`,
             `Reply here in this thread with the email address the document was shared with and I'll try again. You have 30 minutes.`
           ].join('\n')
         }).catch(console.error);
@@ -351,7 +381,7 @@ function runConversion({ channel, threadTs, provider, convert, docUrl, docId, me
         console.error(`Conversion of ${docUrl} aborted: ${error.reason}`);
         await app.client.chat.postMessage({
           channel, thread_ts: threadTs,
-          text: `I had to stop converting this ${provider} document: it is ${MEMORY_SKIP_REASON} (${error.reason}). Please open it in DocSend directly.`
+          text: `I had to stop converting this ${provider} document: it is ${MEMORY_SKIP_REASON} (${error.reason}). Please open it in ${provider} directly.`
         }).catch(console.error);
         return;
       }
@@ -393,7 +423,7 @@ function resumeInterruptedJobs() {
         channel: state.channel,
         threadTs: state.threadTs,
         provider: state.provider,
-        convert: state.provider === 'Pitch' ? convertPitchToPDF : convertDocSendToPDF,
+        convert: CONVERTERS[state.provider] || convertDocSendToPDF,
         docUrl: state.docUrl,
         docId: state.docId,
         messageText: state.messageText,
@@ -583,6 +613,14 @@ expressApp.post('/slack/events', (req, res) => {
             convertOpts = { cookies: pending.cookies, email: pending.email };
             messageTextForRetry = `${pending.messageText} pw:${reply.text.replace(/\s+/g, '')}`;
             ack = 'Got the passcode, continuing...';
+          } else if (reply.kind === 'text' && pending.kind === 'code') {
+            // Papermark's emailed verification code; digits only, people
+            // sometimes paste it with spaces or a dash.
+            const code = reply.text.replace(/\D/g, '');
+            if (code.length >= 4) {
+              convertOpts = { email: pending.email, verifyCode: code };
+              ack = 'Got the code, continuing...';
+            }
           }
 
           if (convertOpts) {
@@ -612,22 +650,26 @@ expressApp.post('/slack/events', (req, res) => {
         }
       }
 
-      // Check if the message contains a DocSend or Pitch link
-      if (messageText && (messageText.includes('docsend.com') || messageText.includes('pitch.com'))) {
+      // Check if the message contains a DocSend, Pitch or Papermark link
+      if (messageText && (messageText.includes('docsend.com') || messageText.includes('pitch.com') || messageText.includes('papermark.'))) {
         console.log('Found document link:', messageText);
 
         // Extract DocSend URL (handle both /view/ and /v/ formats, with or without angle brackets, and custom subdomains)
         const docsendUrl = messageText.match(/<?(https:\/\/(?:[a-zA-Z0-9-]+\.)?docsend\.com\/(?:view\/|v\/)[a-zA-Z0-9\/\-_]+)>?/)?.[1];
         // Extract Pitch URL (share links: pitch.com/v/<slug>, older pitch.com/public/<id>)
         const pitchUrl = messageText.match(/<?(https:\/\/pitch\.com\/(?:v|public)\/[a-zA-Z0-9\/\-_]+)>?/)?.[1];
-        const docUrl = docsendUrl || pitchUrl;
+        // Extract Papermark URL (papermark.com/view/<linkId>; sender-branded
+        // custom domains are not recognised)
+        const papermarkUrl = messageText.match(/<?(https:\/\/(?:www\.)?papermark\.(?:com|io)\/view\/[a-zA-Z0-9\/\-_]+)>?/)?.[1];
+        const docUrl = docsendUrl || pitchUrl || papermarkUrl;
         if (docUrl) {
-          const provider = docsendUrl ? 'DocSend' : 'Pitch';
-          const convert = docsendUrl ? convertDocSendToPDF : convertPitchToPDF;
+          const provider = docsendUrl ? 'DocSend' : pitchUrl ? 'Pitch' : 'Papermark';
+          const convert = CONVERTERS[provider];
           console.log(`Extracted ${provider} URL:`, docUrl);
 
           // Extract document ID from URL (last path segment; for DocSend the
-          // segment after /view/ or /v/, for Pitch the deck slug)
+          // segment after /view/ or /v/, for Pitch the deck slug, for
+          // Papermark the link id after /view/)
           // Dataroom roots (/view/s/<space>) use the space id, not "s".
           const dataroomMatch = docsendUrl && docsendUrl.match(/\/view\/s\/([a-zA-Z0-9\-_]+)/);
           const isDataroom = !!dataroomMatch;
@@ -637,7 +679,9 @@ expressApp.post('/slack/events', (req, res) => {
               ? (docsendUrl.includes('/view/')
                   ? docsendUrl.split('/view/')[1].split('/')[0]
                   : docsendUrl.split('/v/')[1].split('/')[0])
-              : pitchUrl.split('/').filter(Boolean).pop();
+              : papermarkUrl
+                ? papermarkUrl.split('/view/')[1].split('/')[0]
+                : pitchUrl.split('/').filter(Boolean).pop();
           console.log('Extracted document ID:', docId, isDataroom ? '(dataroom)' : '');
 
           // Create a unique key for this message

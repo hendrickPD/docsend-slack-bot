@@ -3,10 +3,12 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const { convertDocSendToPDF, createPDFFromScreenshots } = require('./docsend');
+const { convertPitchToPDF } = require('./pitch');
+const { convertPapermarkToPDF, isPapermarkUrl } = require('./papermark');
 
 function usage() {
   console.error(`
-Usage: node debug.js <docsend-url> [pw:PASSWORD] [flags]
+Usage: node debug.js <docsend-, pitch- or papermark-url> [pw:PASSWORD] [flags]
 
 Flags:
   --headless         Run headless (default: headful, so you can watch)
@@ -20,6 +22,7 @@ Flags:
                      it with --cookies=PATH to reuse that session)
   --cookies=PATH     cookies.json from the run that hit the verification wall
   --email=ADDRESS    Email to enter instead of DOCSEND_EMAIL
+  --code=DIGITS      Papermark: the six-digit code it emailed on the previous run
   --start-index=N    Dataroom: skip the first N documents (what a resumed job
                      does after a restart)
 
@@ -47,6 +50,8 @@ const verifyUrl = verifyUrlArg ? verifyUrlArg.slice('--verify-url='.length) : nu
 const cookiesArg = argv.find(a => a.startsWith('--cookies='));
 const emailArg = argv.find(a => a.startsWith('--email='));
 const emailOverride = emailArg ? emailArg.slice('--email='.length) : undefined;
+const codeArg = argv.find(a => a.startsWith('--code='));
+const verifyCode = codeArg ? codeArg.slice('--code='.length) : null;
 const startIndexArg = argv.find(a => a.startsWith('--start-index='));
 const startIndex = startIndexArg ? Number(startIndexArg.split('=')[1]) || 0 : 0;
 const url = argv.find(a => /^https?:\/\//.test(a));
@@ -128,10 +133,16 @@ async function collectState(ctx) {
 }
 
 async function onCheckpoint(name, { page, frame, extra } = {}) {
-  if (!page) return;
   const n = String(++counter).padStart(2, '0');
   const base = path.join(outDir, `${n}-${name}`);
   console.log(`[checkpoint] ${n}-${name}`);
+
+  // API-driven conversions (Papermark) checkpoint without a page: only the
+  // extras are worth keeping.
+  if (!page) {
+    if (extra !== undefined) fs.writeFileSync(`${base}.extra.json`, JSON.stringify(extra, null, 2));
+    return;
+  }
 
   await page.screenshot({ path: `${base}.png`, fullPage: true }).catch(e =>
     console.log(`  screenshot failed: ${e.message}`));
@@ -200,13 +211,17 @@ async function onCheckpoint(name, { page, frame, extra } = {}) {
   let screenshots;
   let dataroom = null;
   try {
-    const result = await convertDocSendToPDF(url, messageText, {
+    const convert = isPapermarkUrl(url) ? convertPapermarkToPDF
+      : /^https:\/\/pitch\.com\//.test(url) ? convertPitchToPDF
+        : convertDocSendToPDF;
+    const result = await convert(url, messageText, {
       launchOptions,
       onCheckpoint,
       keepOpenOnError: keepOpen && !headless,
       verifyUrl,
       cookies,
       startIndex,
+      verifyCode,
       onSession: (c) => console.log(`Authorized session: ${c.length} cookies`),
       ...(emailOverride ? { email: emailOverride } : {}),
     });
@@ -229,6 +244,17 @@ async function onCheckpoint(name, { page, frame, extra } = {}) {
       console.log('PASSCODE REQUIRED: this link has a passcode gate. Re-run with pw:<passcode> after the URL.');
       traceFile.end();
       process.exit(3);
+    }
+    if (e.code === 'EMAIL_CODE_REQUIRED') {
+      console.log(`EMAIL CODE REQUIRED: Papermark emailed a six-digit code to ${e.email}.`);
+      console.log(`Re-run with: node debug.js ${url} --code=<digits> ${emailOverride ? `--email=${emailOverride} ` : ''}${headless ? '--headless' : ''}`);
+      traceFile.end();
+      process.exit(2);
+    }
+    if (e.code === 'UNSUPPORTED') {
+      console.log(`UNSUPPORTED: ${e.userMessage}`);
+      traceFile.end();
+      process.exit(4);
     }
     if (e.code === 'EMAIL_VERIFICATION_REQUIRED') {
       const cookiesPath = path.join(outDir, 'cookies.json');

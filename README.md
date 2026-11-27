@@ -4,7 +4,7 @@ This Slack bot automatically converts DocSend links shared in your Slack workspa
 
 ## Features
 
-- Automatically detects DocSend links in messages
+- Automatically detects DocSend, Pitch and Papermark links in messages
 - Converts DocSend documents to PDF format
 - Shares the PDF directly in the Slack thread
 - Maintains document formatting and quality
@@ -74,6 +74,11 @@ The bot runs on a small instance (512 MB on Render). Three things keep a long da
    - Detect the DocSend link
    - Convert it to PDF
    - Share the PDF in the thread
+
+## Other providers
+
+- **Pitch** (`pitch.com/v/<slug>`): the deck is played slide by slide in the browser and each slide's final state is screenshotted (`pitch.js`).
+- **Papermark** (`papermark.com/view/<linkId>`): no browser driving needed. Papermark renders pages to images server-side, so the bot reads the link's settings from the view page, records a view through `/api/views` with the poster's email (and `pw:<passcode>` when the link has one), signs the remaining page URLs through `/api/views/pages` and re-encodes each page image to a bounded JPEG (`papermark.js`). Links that require email verification email a six-digit code to the poster; the bot asks for it in the thread, as it asks for DocSend's verification link. Links that require accepting an agreement, Papermark datarooms, Notion-backed links and files without page previews are reported in the thread as unsupported. Sender-branded custom domains are not recognised as Papermark links.
 
 ## Error Handling
 
